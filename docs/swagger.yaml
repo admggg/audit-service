@@ -1,0 +1,209 @@
+basePath: /
+definitions:
+  handler.AuditEventResponse:
+    properties:
+      action:
+        type: string
+      event_id:
+        type: string
+      meta:
+        additionalProperties: {}
+        type: object
+      resource_id:
+        type: string
+      timestamp:
+        type: string
+    type: object
+  handler.CreateAuditRequest:
+    properties:
+      action:
+        type: string
+      meta:
+        additionalProperties: {}
+        type: object
+      resource_id:
+        type: string
+      user_id:
+        type: string
+    type: object
+  handler.CreateAuditResponse:
+    properties:
+      event_id:
+        type: string
+      timestamp:
+        type: string
+    type: object
+  model.RebuildStatsResult:
+    properties:
+      aggregated_rows:
+        type: integer
+      from:
+        type: string
+      messages_read:
+        type: integer
+      to:
+        type: string
+    type: object
+  model.StatsEntry:
+    properties:
+      count:
+        type: integer
+      key:
+        type: string
+    type: object
+  model.StatsResponse:
+    properties:
+      data:
+        items:
+          $ref: '#/definitions/model.StatsEntry'
+        type: array
+      group_by:
+        type: string
+    type: object
+host: localhost:8080
+info:
+  contact: {}
+  description: Microservice for collecting and analysing user actions, backed by PostgreSQL
+    and Kafka.
+  title: Audit Service API
+  version: "1.0"
+paths:
+  /api/admin/rebuild-stats:
+    post:
+      description: Replays events from Kafka for the given period and recalculates
+        stats_cache
+      parameters:
+      - description: Start datetime (RFC3339 or YYYY-MM-DD)
+        in: query
+        name: from
+        required: true
+        type: string
+      - description: End datetime (RFC3339 or YYYY-MM-DD)
+        in: query
+        name: to
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/model.RebuildStatsResult'
+        "400":
+          description: Bad Request
+          schema:
+            type: string
+        "500":
+          description: Internal Server Error
+          schema:
+            type: string
+      summary: Rebuild statistics from Kafka
+      tags:
+      - admin
+  /api/audit:
+    get:
+      description: Returns paginated audit events with optional filters
+      parameters:
+      - description: User ID
+        in: query
+        name: user_id
+        type: string
+      - description: Action type
+        in: query
+        name: action
+        type: string
+      - description: Start date (YYYY-MM-DD)
+        in: query
+        name: from
+        type: string
+      - description: End date (YYYY-MM-DD)
+        in: query
+        name: to
+        type: string
+      - description: Page number
+        in: query
+        name: page
+        type: integer
+      - description: Page size
+        in: query
+        name: limit
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            items:
+              $ref: '#/definitions/handler.AuditEventResponse'
+            type: array
+        "400":
+          description: Bad Request
+          schema:
+            type: string
+        "500":
+          description: Internal Server Error
+          schema:
+            type: string
+      summary: Get audit history
+      tags:
+      - audit
+    post:
+      consumes:
+      - application/json
+      description: Validates and stores audit event in PostgreSQL, then publishes
+        to Kafka
+      parameters:
+      - description: Audit event
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/handler.CreateAuditRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/handler.CreateAuditResponse'
+        "400":
+          description: Bad Request
+          schema:
+            type: string
+      summary: Record user action
+      tags:
+      - audit
+  /api/stats:
+    get:
+      description: Returns action counts grouped by action type or day from PostgreSQL
+      parameters:
+      - description: User ID
+        in: query
+        name: user_id
+        type: string
+      - description: 'Grouping: action or day'
+        in: query
+        name: group_by
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/model.StatsResponse'
+        "400":
+          description: Bad Request
+          schema:
+            type: string
+        "500":
+          description: Internal Server Error
+          schema:
+            type: string
+      summary: Get aggregated statistics
+      tags:
+      - stats
+swagger: "2.0"
