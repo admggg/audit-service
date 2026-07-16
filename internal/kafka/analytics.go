@@ -14,13 +14,18 @@ import (
 )
 
 type AnalyticsWorker struct {
-	consumer    *Consumer
-	statsRepo   *repository.StatsRepository
-	cfg         config.Config
-	logger      *slog.Logger
-	mu          sync.Mutex
-	pending     []kafkaGo.Message
-	hourlyCounts map[string]map[string]int // user_id -> action -> count
+	consumer  *Consumer
+	statsRepo *repository.StatsRepository
+	cfg       config.Config
+	logger    *slog.Logger
+
+	mu      sync.Mutex
+	pending []kafkaGo.Message
+	// buckets хранит поминутные счётчики действий: минута -> user_id -> action -> count.
+	// Корзины живут между flush'ами и удаляются, только когда выпадают из
+	// последнего часа. Благодаря этому каждый flush агрегирует настоящее
+	// скользящее часовое окно, а не только сообщения с прошлого flush.
+	buckets map[time.Time]map[string]map[string]int
 }
 
 func NewAnalyticsWorker(
@@ -33,11 +38,11 @@ func NewAnalyticsWorker(
 	}
 
 	return &AnalyticsWorker{
-		consumer:     NewConsumer(cfg, logger),
-		statsRepo:    statsRepo,
-		cfg:          cfg,
-		logger:       logger,
-		hourlyCounts: make(map[string]map[string]int),
+		consumer:  NewConsumer(cfg, logger),
+		statsRepo: statsRepo,
+		cfg:       cfg,
+		logger:    logger,
+		buckets:   make(map[time.Time]map[string]map[string]int),
 	}
 }
 
@@ -62,7 +67,7 @@ func (w *AnalyticsWorker) Start(ctx context.Context) {
 
 		default:
 			readCtx, cancel := context.WithTimeout(ctx, time.Second)
-			msg, err := w.consumer.ReadMessage(readCtx)
+			msg, err := w.consumer.FetchMessage(readCtx)
 			cancel()
 
 			if err != nil {
@@ -77,6 +82,8 @@ func (w *AnalyticsWorker) Start(ctx context.Context) {
 	}
 }
 
+// processMessage кладёт событие в корзину его минуты, чтобы позже flush мог
+// собрать из корзин скользящее часовое окно.
 func (w *AnalyticsWorker) processMessage(msg kafkaGo.Message) {
 	var event model.AuditEvent
 	if err := json.Unmarshal(msg.Value, &event); err != nil {
@@ -84,51 +91,81 @@ func (w *AnalyticsWorker) processMessage(msg kafkaGo.Message) {
 		return
 	}
 
-	cutoff := time.Now().Add(-time.Hour)
-	if event.CreatedAt.Before(cutoff) {
-		w.mu.Lock()
-		w.pending = append(w.pending, msg)
-		w.mu.Unlock()
-		return
-	}
+	minute := event.CreatedAt.Truncate(time.Minute)
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if w.hourlyCounts[event.UserID] == nil {
-		w.hourlyCounts[event.UserID] = make(map[string]int)
-	}
-	w.hourlyCounts[event.UserID][event.Action]++
+	// Запоминаем каждое прочитанное сообщение, чтобы его оффсет закоммитился
+	// на следующем flush, даже если событие слишком старое для окна.
 	w.pending = append(w.pending, msg)
+
+	if event.CreatedAt.Before(time.Now().Add(-time.Hour)) {
+		return
+	}
+
+	bucket := w.buckets[minute]
+	if bucket == nil {
+		bucket = make(map[string]map[string]int)
+		w.buckets[minute] = bucket
+	}
+	if bucket[event.UserID] == nil {
+		bucket[event.UserID] = make(map[string]int)
+	}
+	bucket[event.UserID][event.Action]++
 }
 
+// flush снимает поминутные корзины за последний час и сохраняет каждую как
+// отдельное минутное окно [minute, minute+1m] в stats_cache — тот же формат,
+// что пишет rebuild, поэтому в таблице не смешиваются разные модели агрегатов.
+// Оффсеты коммитятся только после успешной записи.
 func (w *AnalyticsWorker) flush(ctx context.Context) error {
+	windowStart := time.Now().Add(-time.Hour).Truncate(time.Minute)
+
 	w.mu.Lock()
-	countsCopy := w.hourlyCounts
-	pendingCopy := append([]kafkaGo.Message(nil), w.pending...)
-	w.hourlyCounts = make(map[string]map[string]int)
-	w.pending = nil
-	w.mu.Unlock()
-
-	if len(countsCopy) == 0 {
-		return nil
-	}
-
-	windowEnd := time.Now()
-	windowStart := windowEnd.Add(-time.Hour)
-
-	for userID, actions := range countsCopy {
-		if err := w.statsRepo.UpsertBatch(ctx, userID, actions, windowStart, windowEnd); err != nil {
-			return err
+	// 1. Выкидываем корзины, выпавшие из последнего часа.
+	for minute := range w.buckets {
+		if minute.Before(windowStart) {
+			delete(w.buckets, minute)
 		}
 	}
 
-	w.logger.Info("stats_cache updated",
-		"users", len(countsCopy),
-		"window_start", windowStart.Format(time.RFC3339),
-		"window_end", windowEnd.Format(time.RFC3339),
-	)
+	// 2. Глубокая копия оставшихся корзин, чтобы писать в БД уже вне блокировки
+	// (не держать mutex на время сетевых/дисковых операций).
+	snapshot := make(map[time.Time]map[string]map[string]int, len(w.buckets))
+	for minute, users := range w.buckets {
+		usersCopy := make(map[string]map[string]int, len(users))
+		for userID, actions := range users {
+			actionsCopy := make(map[string]int, len(actions))
+			for action, count := range actions {
+				actionsCopy[action] = count
+			}
+			usersCopy[userID] = actionsCopy
+		}
+		snapshot[minute] = usersCopy
+	}
 
+	pendingCopy := append([]kafkaGo.Message(nil), w.pending...)
+	w.pending = nil
+	w.mu.Unlock()
+
+	// 3. Пишем каждую минутную корзину как окно [minute, minute+1m].
+	// ReplaceWindow перезаписывает окно целиком — повторный flush идемпотентен.
+	minuteBuckets := 0
+	for minute, users := range snapshot {
+		for userID, counts := range users {
+			if err := w.statsRepo.ReplaceWindow(ctx, userID, counts, minute, minute.Add(time.Minute)); err != nil {
+				return err
+			}
+			minuteBuckets++
+		}
+	}
+
+	if minuteBuckets > 0 {
+		w.logger.Info("stats_cache updated", "minute_buckets", minuteBuckets)
+	}
+
+	// 4. Оффсеты коммитим только после успешной записи агрегатов.
 	if len(pendingCopy) > 0 {
 		return w.consumer.Commit(ctx, pendingCopy...)
 	}

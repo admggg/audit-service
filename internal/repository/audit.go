@@ -18,8 +18,19 @@ func NewAuditRepository(db *pgx.Conn) *AuditRepository {
 	return &AuditRepository{db: db}
 }
 
-func (r *AuditRepository) Save(ctx context.Context, event model.AuditEvent) error {
-	_, err := r.db.Exec(
+// Save записывает событие в audit_log и задание на публикацию в outbox в ОДНОЙ
+// транзакции. Либо фиксируются обе вставки, либо ни одной — это ядро паттерна
+// Transactional Outbox: рассинхрон между БД и тем, что уйдёт в Kafka, исключён.
+func (r *AuditRepository) Save(ctx context.Context, event model.AuditEvent, payload []byte) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	// Rollback после успешного Commit — no-op, поэтому defer безопасен: если
+	// Commit не дошёл (паника/ранний return), транзакция гарантированно откатится.
+	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(
 		ctx,
 		`
 		INSERT INTO audit_log
@@ -32,8 +43,21 @@ func (r *AuditRepository) Save(ctx context.Context, event model.AuditEvent) erro
 		event.ResourceID,
 		event.Meta,
 		event.CreatedAt,
-	)
-	return err
+	); err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(
+		ctx,
+		`INSERT INTO outbox (event_id, kafka_key, payload) VALUES ($1, $2, $3)`,
+		event.EventID,
+		event.UserID,
+		payload,
+	); err != nil {
+		return err
+	}
+
+	return tx.Commit(ctx)
 }
 
 func (r *AuditRepository) Get(

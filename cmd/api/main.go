@@ -5,6 +5,7 @@ import (
 	"audit-service/internal/database"
 	"audit-service/internal/handler"
 	"audit-service/internal/kafka"
+	"audit-service/internal/outbox"
 	"audit-service/internal/repository"
 	"audit-service/internal/service"
 	"context"
@@ -44,9 +45,24 @@ func main() {
 	auditRepo := repository.NewAuditRepository(db)
 	statsRepo := repository.NewStatsRepository(db)
 
-	auditService := service.NewAuditService(auditRepo, producer)
+	auditService := service.NewAuditService(auditRepo)
 	statsService := service.NewStatsService(auditRepo)
 	rebuildService := service.NewRebuildService(replayer, statsRepo)
+
+	// Outbox-relay публикует в Kafka строки, записанные транзакционно вместе с
+	// audit_log. Своё отдельное соединение с БД — чтобы фоновый опрос outbox
+	// никогда не конкурировал с HTTP-обработчиками за основное соединение
+	// (pgx.Conn не потокобезопасен).
+	relayDB, err := database.Connect(cfg)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer relayDB.Close(context.Background())
+
+	relay := outbox.NewRelay(repository.NewOutboxRepository(relayDB), producer, logger)
+	relayCtx, stopRelay := context.WithCancel(context.Background())
+	defer stopRelay()
+	go relay.Start(relayCtx)
 
 	auditHandler := handler.NewAuditHandler(auditService)
 	statsHandler := handler.NewStatsHandler(statsService)
@@ -102,6 +118,8 @@ func main() {
 	<-quit
 
 	logger.Info("shutting down server")
+
+	stopRelay()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

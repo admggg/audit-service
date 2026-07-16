@@ -26,23 +26,30 @@ func NewConsumer(cfg config.Config, logger *slog.Logger) *Consumer {
 
 	return &Consumer{
 		reader: kafkaGo.NewReader(kafkaGo.ReaderConfig{
-			Brokers:        []string{cfg.KafkaBrokers},
-			GroupID:        cfg.ConsumerGroup,
-			Topic:          cfg.TopicName,
-			MinBytes:       cfg.MinBytes,
-			MaxBytes:       cfg.MaxBytes,
-			CommitInterval: cfg.CommitInterval,
-			StartOffset:    kafkaGo.LastOffset,
+			Brokers:  []string{cfg.KafkaBrokers},
+			GroupID:  cfg.ConsumerGroup,
+			Topic:    cfg.TopicName,
+			MinBytes: cfg.MinBytes,
+			MaxBytes: cfg.MaxBytes,
+			// CommitInterval намеренно оставлен нулевым (автокоммит выключен).
+			// При ненулевом значении kafka-go коммитит оффсеты в фоне по таймеру,
+			// из-за чего сообщения помечались бы обработанными ещё до записи в
+			// stats_cache. Оффсеты коммитятся вручную через Commit() только
+			// после успешного flush в БД.
+			StartOffset: kafkaGo.LastOffset,
 		}),
 		logger:   logger,
 		assigned: make(map[int]struct{}),
 	}
 }
 
-func (c *Consumer) ReadMessage(ctx context.Context) (kafkaGo.Message, error) {
+func (c *Consumer) FetchMessage(ctx context.Context) (kafkaGo.Message, error) {
 	c.checkRebalance()
 
-	msg, err := c.reader.ReadMessage(ctx)
+	// FetchMessage (в отличие от ReadMessage) возвращает следующее сообщение
+	// БЕЗ коммита его оффсета. Коммит делается явно через Commit() уже после
+	// того, как сообщение надёжно обработано (записано в stats_cache).
+	msg, err := c.reader.FetchMessage(ctx)
 	if err != nil {
 		return kafkaGo.Message{}, err
 	}

@@ -4,6 +4,7 @@ import (
 	"audit-service/internal/model"
 	"audit-service/internal/service"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strconv"
 	"time"
@@ -48,9 +49,20 @@ type AuditEventResponse struct {
 // @Failure      400   {string}  string
 // @Router       /api/audit [post]
 func (h *AuditHandler) Create(w http.ResponseWriter, r *http.Request) {
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+
 	var req CreateAuditRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decoder.Decode(&req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+
+	// Тело должно содержать ровно один JSON-объект: второй Decode обязан
+	// вернуть io.EOF (поток закончился). Любой другой результат означает, что
+	// после объекта идёт лишний контент (ещё один объект или мусор).
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		http.Error(w, "body must contain a single json object", http.StatusBadRequest)
 		return
 	}
 

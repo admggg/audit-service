@@ -1,31 +1,22 @@
 package service
 
 import (
-	"audit-service/internal/kafka"
 	"audit-service/internal/model"
 	"audit-service/internal/repository"
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/google/uuid"
 )
 
 type AuditService struct {
-	repo     *repository.AuditRepository
-	producer *kafka.Producer
+	repo *repository.AuditRepository
 }
 
-func NewAuditService(
-	repo *repository.AuditRepository,
-	producer *kafka.Producer,
-) *AuditService {
-	return &AuditService{
-		repo:     repo,
-		producer: producer,
-	}
+func NewAuditService(repo *repository.AuditRepository) *AuditService {
+	return &AuditService{repo: repo}
 }
 
 func (s *AuditService) Create(ctx context.Context, event model.AuditEvent) (model.AuditEvent, error) {
@@ -40,7 +31,7 @@ func (s *AuditService) Create(ctx context.Context, event model.AuditEvent) (mode
 
 	switch event.Action {
 	case "login", "view", "purchase":
-		// всё хорошо
+
 	default:
 		return model.AuditEvent{}, errors.New("invalid action")
 	}
@@ -55,29 +46,19 @@ func (s *AuditService) Create(ctx context.Context, event model.AuditEvent) (mode
 
 	event.CreatedAt = time.Now()
 
-	// 1. Сохраняем в PostgreSQL
-	err := s.repo.Save(ctx, event)
+	// Готовим payload, который позже уедет в Kafka.
+	payload, err := json.Marshal(event)
 	if err != nil {
 		return model.AuditEvent{}, err
 	}
 
-	// 2. Подготавливаем сообщение для Kafka
-	data, err := json.Marshal(event)
-	if err != nil {
+	// Transactional Outbox: событие и задание на публикацию пишутся в одной
+	// транзакции БД (audit_log + outbox). Прямой отправки в Kafka из запроса
+	// больше нет, поэтому нет и риска "в БД записано, а в Kafka — нет".
+	// Фактическую публикацию делает outbox-relay асинхронно.
+	if err := s.repo.Save(ctx, event, payload); err != nil {
 		return model.AuditEvent{}, err
 	}
-
-	// 3. Отправляем в Kafka
-	err = s.producer.Send(
-		ctx,
-		event.UserID,
-		data,
-	)
-	if err != nil {
-		return model.AuditEvent{}, err
-	}
-
-	fmt.Println("Kafka event sent!")
 
 	return event, nil
 }
